@@ -3,6 +3,10 @@ const Category = require("../models/Category");
 const Brand = require("../models/Brand");
 const siteContentService = require("./siteContentService");
 const { homeSections } = require("./homeSectionsService");
+const catalogCounts = require("../utils/catalogCounts");
+const { remember } = require("../utils/memoCache");
+
+const HOMEPAGE_MS = 60 * 1000;
 
 class HomepageService {
 
@@ -17,48 +21,20 @@ class HomepageService {
   // ----------------------------
   // Homepage Categories
   // ----------------------------
+  // Departments with the most products (counts from one cached query,
+  // src/utils/catalogCounts.js, instead of a join that read every product).
   async getCategories(limit = 8) {
-    const categories = await Category.aggregate([
+    const [departments, counts] = await Promise.all([
       // Departments hidden in the admin are not shown.
-      { $match: { level: 1, isActive: { $ne: false } } },
-      {
-  $lookup: {
-    from: "products",
-    let: { categorySlug: "$slug" },
-    pipeline: [
-      {
-        $match: {
-          $expr: {
-            $or: [
-              { $eq: ["$department", "$$categorySlug"] },
-              { $eq: ["$parentCategory", "$$categorySlug"] },
-              { $eq: ["$childCategory", "$$categorySlug"] }
-            ]
-          },
-          visibility: "published",
-          isActive: true
-        }
-      }
-    ],
-    as: "products"
-  },
-},
-      {
-      $project: {
-        name: 1,
-        slug: 1,
-        image: 1,
-        icon: 1,
-        productCount: { $size: "$products" },
-      },
-    },
+      Category.find({ level: 1, isActive: { $ne: false } }, { name: 1, slug: 1, image: 1, icon: 1 }).lean(),
+      catalogCounts(),
+    ]);
+    return departments
+      .map((c) => ({ ...c, productCount: counts.byCategory.get(c.slug) || 0 }))
+      .sort((a, b) => b.productCount - a.productCount || String(a.name).localeCompare(String(b.name)))
+      .slice(0, limit);
+  }
 
-    { $sort: { productCount: -1, name: 1 } },
-    { $limit: limit },
-  ]);
-
-  return categories;
-}
   // ----------------------------
   // Product rows: set up in the admin (Homepage page), see homeSectionsService
   // ----------------------------
@@ -84,43 +60,15 @@ class HomepageService {
   // Popular Brands
   // ----------------------------
   async getPopularBrands(limit = 8) {
-    const brands = await Brand.aggregate([
-      { $match: { isActive: { $ne: false } } },
-      {
-        $lookup: {
-          from: "products",
-          // by slug: a brand renamed in the admin still finds its products
-          localField: "slug",
-          foreignField: "brandSlug",
-          as: "products",
-        },
-      },
-      {
-        $project: {
-          name: 1,
-          slug: 1,
-          logo: 1,
-          productCount: {
-            $size: {
-              $filter: {
-                input: "$products",
-                as: "product",
-                cond: {
-                  $and: [
-                    { $eq: ["$$product.visibility", "published"] },
-                    { $eq: ["$$product.isActive", true] },
-                  ],
-                },
-              },
-            },
-          },
-        },
-      },
-      { $sort: { productCount: -1 } },
-      { $limit: limit },
+    const [brands, counts] = await Promise.all([
+      Brand.find({ isActive: { $ne: false } }, { name: 1, slug: 1, logo: 1 }).lean(),
+      catalogCounts(),
     ]);
-
-    return brands;
+    // by slug: a brand renamed in the admin still finds its products
+    return brands
+      .map((b) => ({ ...b, productCount: counts.byBrand.get(b.slug) || 0 }))
+      .sort((a, b) => b.productCount - a.productCount || String(a.name).localeCompare(String(b.name)))
+      .slice(0, limit);
   }
 
   // ----------------------------
@@ -146,7 +94,12 @@ class HomepageService {
   // ----------------------------
   // Homepage Payload
   // ----------------------------
+  // Same for every visitor: cached 1 minute (and cleared on admin changes).
   async getHomepageData() {
+    return remember("homepage", HOMEPAGE_MS, () => this.buildHomepageData());
+  }
+
+  async buildHomepageData() {
     const [heroBanners, categories, sections, popularBrands, stats] = await Promise.all([
       this.getHeroBanners(),
       this.getCategories(),

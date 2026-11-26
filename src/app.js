@@ -5,6 +5,8 @@ const cors = require("cors");
 const helmet = require("helmet");
 const compression = require("compression");
 const morgan = require("morgan");
+const { forgetAll } = require("./utils/memoCache");
+const { clearCache: clearHomeSections } = require("./services/homeSectionsService");
 
 // Routes
 const productRoutes = require("./routes/productRoutes");
@@ -53,7 +55,38 @@ app.use(
 
 app.use(express.urlencoded({ extended: true }));
 
-app.use(morgan("dev"));
+// Request log (what PM2 logs shows). Requests that repeat all day by design
+// and went fine are left out, so the log shows what matters: the admin's
+// new-order check (every 15 s while the dashboard is open), page-view
+// counting, search suggestions while typing and the health check. Errors
+// (status 400+) and anything slower than 1 second are always shown.
+// LOG_REQUESTS=all in .env shows every request again.
+const QUIET = [/^\/api\/v1\/admin\/notifications(\?|$)/, /^\/api\/v1\/track(\?|$)/, /^\/api\/v1\/search\/suggestions(\?|$)/, /^\/health(\?|$)/];
+app.use(
+  morgan("dev", {
+    skip: (req, res) => {
+      if (process.env.LOG_REQUESTS === "all") return false;
+      if (res.statusCode >= 400) return false;
+      const ms = Number(morgan["response-time"](req, res));
+      if (ms > 1000) return false;
+      return QUIET.some((pattern) => pattern.test(req.originalUrl));
+    },
+  })
+);
+
+// Any change made in the admin (add, edit, hide, delete…): forget the saved
+// website answers (menu, brands, homepage), so the change shows at once.
+app.use("/api/v1/admin", (req, res, next) => {
+  if (req.method !== "GET") {
+    res.on("finish", () => {
+      if (res.statusCode < 400) {
+        forgetAll();
+        clearHomeSections();
+      }
+    });
+  }
+  next();
+});
 
 // ===============================
 // Health Check

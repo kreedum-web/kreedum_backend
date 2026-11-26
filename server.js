@@ -14,6 +14,19 @@ const PORT = process.env.PORT || 5000;
 
 // console.log(":", process.env.MONGODB_URI);
 
+// Right after a restart, prepare the answers every visitor needs (menu,
+// brands, homepage), so the first visitor doesn't wait for them.
+function warmUp() {
+  const started = Date.now();
+  Promise.all([
+    require("./src/services/categoryService").getCategoryTree(),
+    require("./src/services/brandService").getAllBrands(),
+    require("./src/services/homepageService").getHomepageData(),
+  ])
+    .then(() => console.log(`🔥 Website menu, brands and homepage ready (${Date.now() - started} ms)`))
+    .catch((error) => console.warn("Warm-up skipped:", error.message));
+}
+
 async function startServer() {
   await connectDatabase();
   await ensureCartIndexes();
@@ -26,6 +39,7 @@ async function startServer() {
 
   app.listen(PORT, () => {
     console.log(`🚀 Kreedum API running on port ${PORT}`);
+    warmUp();
     // Which way emails go out (see src/utils/mailer.js).
     const mail = transportName();
     console.log(

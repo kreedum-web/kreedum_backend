@@ -2,36 +2,32 @@ const Brand = require('../models/Brand');
 const Product = require('../models/Product');
 const Category = require('../models/Category');
 const getCatalogImages = require('../utils/catalogImages');
+const catalogCounts = require('../utils/catalogCounts');
+const { remember } = require('../utils/memoCache');
+
+const LIST_MS = 2 * 60 * 1000;
 
 class BrandService {
-  // Get all brands with product counts
+  // Get all brands with product counts (one count query for all brands,
+  // whole list cached 2 minutes, see src/utils/memoCache.js)
   async getAllBrands() {
-    const [brands, images] = await Promise.all([
-      // Inactive brands (hidden in src/config/brandRules.js, or no products) stay off the site.
-      Brand.find({ isActive: { $ne: false } }).sort({ name: 1 }).lean(),
-      getCatalogImages(),
-    ]);
+    return remember('brands:all', LIST_MS, async () => {
+      const [brands, images, counts] = await Promise.all([
+        // Inactive brands (hidden in src/config/brandRules.js, or no products) stay off the site.
+        Brand.find({ isActive: { $ne: false } }).sort({ name: 1 }).lean(),
+        getCatalogImages(),
+        catalogCounts(),
+      ]);
 
-    const brandsWithCounts = await Promise.all(
-      brands.map(async (brand) => {
-        const productCount = await Product.countDocuments({
-          brandSlug: brand.slug,
-          visibility: 'published',
-          isActive: true,
-        });
-
-        return {
-          ...brand,
-          productCount,
-          // logo: Cloudinary logo (npm run brands:logos), '' when there's none.
-          // image: the logo, else a product photo (kept for older website versions)
-          logo: brand.logo || '',
-          image: brand.logo || images.byBrand.get(brand.slug) || '',
-        };
-      })
-    );
-
-    return brandsWithCounts;
+      return brands.map((brand) => ({
+        ...brand,
+        productCount: counts.byBrand.get(brand.slug) || 0,
+        // logo: Cloudinary logo (npm run brands:logos), '' when there's none.
+        // image: the logo, else a product photo (kept for older website versions)
+        logo: brand.logo || '',
+        image: brand.logo || images.byBrand.get(brand.slug) || '',
+      }));
+    });
   }
 
   // Get brand by slug
@@ -40,27 +36,14 @@ class BrandService {
 
     if (!brand) return null;
 
-    const stats = {
-      totalProducts: await Product.countDocuments({
-        brandSlug: slug,
-        visibility: 'published',
-        isActive: true,
-      }),
-
-      featuredProducts: await Product.countDocuments({
-        brandSlug: slug,
-        isFeatured: true,
-        visibility: 'published',
-        isActive: true,
-      }),
-
-      bestSellers: await Product.countDocuments({
-        brandSlug: slug,
-        isBestSeller: true,
-        visibility: 'published',
-        isActive: true,
-      }),
-    };
+    // The three counts at the same time, not one after another.
+    const live = { brandSlug: slug, visibility: 'published', isActive: true };
+    const [totalProducts, featuredProducts, bestSellers] = await Promise.all([
+      Product.countDocuments(live),
+      Product.countDocuments({ ...live, isFeatured: true }),
+      Product.countDocuments({ ...live, isBestSeller: true }),
+    ]);
+    const stats = { totalProducts, featuredProducts, bestSellers };
 
     // Which departments / categories this brand has products in, with counts,
     // in the website menu order — for the brand page's category filter.

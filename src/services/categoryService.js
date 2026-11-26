@@ -1,13 +1,21 @@
 const Category = require('../models/Category');
 const Product = require('../models/Product');
 const getCatalogImages = require('../utils/catalogImages');
+const { remember } = require('../utils/memoCache');
+
+const TREE_MS = 2 * 60 * 1000;
 
 
 class CategoryService {
   // Full category tree for website mega menu.
   // Same order as the Metro Sports menu (displayOrder), with product counts
   // so the website can hide empty categories.
+  // Same for every visitor: cached 2 minutes (and cleared on admin changes).
   async getCategoryTree() {
+    return remember('categories:tree', TREE_MS, () => this.buildCategoryTree());
+  }
+
+  async buildCategoryTree() {
     const [categories, images] = await Promise.all([
       Category.find({ isActive: { $ne: false } })
         .sort({ level: 1, displayOrder: 1, name: 1 })
