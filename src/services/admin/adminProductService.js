@@ -117,6 +117,75 @@ const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"
 
 const isLive = (p) => p.isActive && p.visibility === "published";
 
+// ---------------------------------------------------------------------------
+// Options for products added by hand (weight, speed, size…)
+// ---------------------------------------------------------------------------
+const MAX_OPTIONS = 3;
+const MAX_VALUES = 30;
+const MAX_VERSIONS = 100;
+const cleanText = (v, max = 40) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+const comboKey = (options, names) => names.map((n) => `${n}=${options[n]}`).join("|");
+
+/**
+ * body.options:  [{ name: "Weight", values: ["2.5 kg", "5 kg"] }, …]   up to 3
+ * body.variants: [{ variantId?, options: { Weight: "5 kg" }, sellingPrice, mrp?, inStock?, sku? }]
+ *                one per version that exists (not every combination has to)
+ * Returns { options, variants }, checked. Kept variantIds stay the same, so
+ * carts holding that version still work; new versions get a new id.
+ */
+function cleanManualOptions(body, existingVariants = []) {
+  const options = [];
+  for (const raw of Array.isArray(body.options) ? body.options : []) {
+    const name = cleanText(raw?.name, 30);
+    const values = [...new Set((Array.isArray(raw?.values) ? raw.values : []).map((v) => cleanText(v, 40)).filter(Boolean))];
+    if (!name && !values.length) continue;
+    if (!name) throw new HttpError(400, "Every option needs a name (e.g. Weight).");
+    if (!values.length) throw new HttpError(400, `Option "${name}" needs at least one choice (e.g. 5 kg).`);
+    if (values.length > MAX_VALUES) throw new HttpError(400, `Option "${name}" has more than ${MAX_VALUES} choices.`);
+    if (options.some((o) => o.name.toLowerCase() === name.toLowerCase())) throw new HttpError(400, `Option "${name}" is there twice.`);
+    options.push({ name, values });
+  }
+  if (options.length > MAX_OPTIONS) throw new HttpError(400, `A product can have up to ${MAX_OPTIONS} options.`);
+  if (!options.length) return { options: [], variants: [] };
+
+  const names = options.map((o) => o.name);
+  const known = new Map(existingVariants.map((v) => [v.variantId, v]));
+  const seen = new Set();
+  const variants = [];
+  for (const raw of Array.isArray(body.variants) ? body.variants : []) {
+    const chosen = {};
+    for (const option of options) {
+      const value = cleanText(raw?.options?.[option.name], 40);
+      if (!option.values.includes(value)) throw new HttpError(400, `Pick a ${option.name} for every version.`);
+      chosen[option.name] = value;
+    }
+    const key = comboKey(chosen, names);
+    if (seen.has(key)) throw new HttpError(400, `The version "${names.map((n) => chosen[n]).join(" / ")}" is there twice.`);
+    seen.add(key);
+    const sellingPrice = price(raw?.sellingPrice, `Price of ${names.map((n) => chosen[n]).join(" / ")}`);
+    if (!sellingPrice) throw new HttpError(400, `Enter a price for ${names.map((n) => chosen[n]).join(" / ")}.`);
+    const mrp = raw?.mrp === undefined || raw?.mrp === "" ? 0 : price(raw.mrp, "MRP");
+    const id = raw?.variantId && known.has(String(raw.variantId)) ? String(raw.variantId) : `m${new mongoose.Types.ObjectId()}`;
+    variants.push({
+      variantId: id,
+      options: chosen,
+      label: names.map((n) => chosen[n]).join(" / "),
+      sku: cleanText(raw?.sku, 60),
+      mrp: Math.max(mrp, sellingPrice),
+      sellingPrice,
+      inStock: raw?.inStock !== false,
+      image: known.get(id)?.image || "",
+    });
+  }
+  if (!variants.length) throw new HttpError(400, "Add at least one version with its price, or remove the options.");
+  if (variants.length > MAX_VERSIONS) throw new HttpError(400, `Up to ${MAX_VERSIONS} versions per product.`);
+  // Show choices in the order they're listed.
+  return { options, variants };
+}
+
+/** "2.5 kg" < "5 kg" < "10 kg"; words after numbers. */
+const naturalCompare = (a, b) => String(a).localeCompare(String(b), "en", { numeric: true, sensitivity: "base" });
+
 function listItem(p) {
   return {
     id: String(p._id),
@@ -321,7 +390,7 @@ class AdminProductService {
     checkId(productId);
     const product = await Product.findById(productId).lean();
     if (!product) throw new HttpError(404, "Product not found.");
-    return { ...listItem(product), images: product.images || [], variants: product.variants || [],
+    return { ...listItem(product), images: product.images || [], variants: product.variants || [], options: product.options || [],
       availabilityMessage: product.availabilityMessage, isFeatured: product.isFeatured,
       isBestSeller: product.isBestSeller, isNewArrival: product.isNewArrival, isTrending: product.isTrending,
       readyStock: Boolean(product.readyStock),
@@ -420,7 +489,30 @@ class AdminProductService {
       product.seo = seoFor(product);
     }
 
-    if (Array.isArray(body.variants) && product.variants?.length) {
+    // ---- options of a product added by hand: the whole list is replaced.
+    if (isManual(product) && (body.options !== undefined || (body.variants !== undefined && !product.variants?.length))) {
+      const { options, variants } = cleanManualOptions(
+        { options: body.options ?? product.options, variants: body.variants ?? [] },
+        (product.variants || []).map((v) => (v.toObject ? v.toObject() : v))
+      );
+      const plain = (list) => JSON.stringify((list || []).map((x) => (x.toObject ? x.toObject() : x)));
+      if (plain(options) !== plain(product.options) || plain(variants) !== plain(product.variants)) {
+        product.options = options;
+        product.variants = variants;
+        changed.add("options").add("variants");
+        if (variants.length) {
+          // The product's own price is its cheapest version ("from ₹…").
+          const cheapest = [...variants].sort((a, b) => a.sellingPrice - b.sellingPrice)[0];
+          product.sellingPrice = cheapest.sellingPrice;
+          product.mrp = cheapest.mrp;
+          product.maxPrice = Math.max(...variants.map((v) => v.sellingPrice));
+          if (product.stockStatus === "enquiry_only") product.stockStatus = "in_stock";
+        } else {
+          product.maxPrice = product.sellingPrice;
+        }
+        ["sellingPrice", "mrp", "maxPrice"].forEach((f) => changed.add(f));
+      }
+    } else if (Array.isArray(body.variants) && product.variants?.length) {
       const edits = new Map(body.variants.map((v) => [String(v.variantId), v]));
       let touched = false;
       product.variants = product.variants.map((variant) => {
@@ -460,6 +552,13 @@ class AdminProductService {
       if (!product.variants?.length) product.maxPrice = product.sellingPrice;
       ["mrp", "discountPercent", "maxPrice"].forEach((f) => changed.add(f));
     }
+    // With versions, the product's own price always follows its cheapest one.
+    if ((changed.has("sellingPrice") || changed.has("mrp")) && isManual(product) && product.variants?.length) {
+      const cheapest = [...product.variants].sort((a, b) => a.sellingPrice - b.sellingPrice)[0];
+      product.sellingPrice = cheapest.sellingPrice;
+      product.mrp = cheapest.mrp;
+      product.discountPercent = discountOf(product.mrp, product.sellingPrice);
+    }
 
     if (!changed.size) return this.get(productId);
 
@@ -479,7 +578,8 @@ class AdminProductService {
   /**
    * Add a product by hand.
    * body: { name, brand, categorySlug, sellingPrice?, mrp?, stockStatus?, availabilityMessage?,
-   *         sku?, descriptionText?, features? (lines), live? }
+   *         sku?, descriptionText?, features? (lines), live?,
+   *         options?, variants? (versions with their own price, see cleanManualOptions) }
    * No price (0) = "Price on enquiry". Photos are added afterwards with addImage.
    */
   async create(body = {}) {
@@ -490,7 +590,8 @@ class AdminProductService {
     const sellingPrice = body.sellingPrice === undefined || body.sellingPrice === "" ? 0 : price(body.sellingPrice, "Selling price");
     const mrpInput = body.mrp === undefined || body.mrp === "" ? 0 : price(body.mrp, "MRP");
     const mrp = Math.max(mrpInput, sellingPrice);
-    const stockStatus = sellingPrice
+    const withOptions = Array.isArray(body.options) && body.options.length > 0;
+    const stockStatus = sellingPrice || withOptions
       ? EDITABLE.stockStatus(body.stockStatus || "in_stock")
       : "enquiry_only"; // no price: customers enquire
 
@@ -524,11 +625,57 @@ class AdminProductService {
         brand: body.brand,
         categorySlug: body.categorySlug,
         live: body.live !== false,
+        ...(Array.isArray(body.options) && body.options.length ? { options: body.options, variants: body.variants || [] } : {}),
       });
     } catch (error) {
       await Product.deleteOne({ _id: product._id }); // bad brand / category: nothing half-made
       throw error;
     }
+  }
+
+  /**
+   * Options other products in this category already use, to fill in quickly:
+   * e.g. Dumbbells → Weight: 1 kg, 2 kg, 2.5 kg, 5 kg…
+   * Looks at the category itself, then its parent, then its department.
+   */
+  async optionSuggestions(categorySlug) {
+    const category = await Category.findOne({ slug: String(categorySlug || "") }).lean();
+    if (!category) return { suggestions: [] };
+    const path = category.path?.length ? category.path : [category.slug];
+    for (let i = path.length - 1; i >= 0; i--) {
+      const products = await Product.find(
+        { categoryPath: path[i], "options.0": { $exists: true } },
+        { options: 1 }
+      ).limit(300).lean();
+      const byName = new Map();
+      for (const p of products) {
+        for (const o of p.options || []) {
+          const name = cleanText(o.name, 30);
+          if (!name || /^title$/i.test(name)) continue; // Shopify's empty "Title"
+          const entry = byName.get(name.toLowerCase()) || { name, products: 0, values: new Map() };
+          entry.products++;
+          for (const v of o.values || []) {
+            const value = cleanText(v, 40);
+            if (value && !/^default title$/i.test(value)) entry.values.set(value, (entry.values.get(value) || 0) + 1);
+          }
+          byName.set(name.toLowerCase(), entry);
+        }
+      }
+      const suggestions = [...byName.values()]
+        .filter((e) => e.values.size)
+        .sort((a, b) => b.products - a.products)
+        .slice(0, 5)
+        .map((e) => ({
+          name: e.name,
+          usedBy: e.products,
+          values: [...e.values.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_VALUES).map(([v]) => v).sort(naturalCompare),
+        }));
+      if (suggestions.length) {
+        const from = await Category.findOne({ slug: path[i] }, { name: 1 }).lean();
+        return { suggestions, from: from?.name || path[i] };
+      }
+    }
+    return { suggestions: [] };
   }
 
   /** Delete a product added by hand. Supplier products can only be hidden. */
@@ -627,3 +774,4 @@ class AdminProductService {
 
 module.exports = new AdminProductService();
 module.exports.REBUILD_FIELDS = REBUILD_FIELDS;
+module.exports.cleanManualOptions = cleanManualOptions;

@@ -150,6 +150,7 @@ router.get("/products", handle((req) => products.list(req.query)));
 router.post("/products", handle((req) => products.create(req.body)));
 router.post("/products/bulk-live", handle((req) => products.bulkSetLive(req.body)));
 router.post("/products/bulk-ready-stock", handle((req) => products.bulkSetReadyStock(req.body)));
+router.get("/products/option-suggestions", handle((req) => products.optionSuggestions(req.query.category)));
 router.get("/products/:id", handle((req) => products.get(req.params.id)));
 router.delete("/products/:id", handle((req) => products.remove(req.params.id)));
 router.patch("/products/:id", handle((req) => products.update(req.params.id, req.body)));
@@ -225,6 +226,7 @@ router.get("/home-sections/:id/picks", handle((req) => homeSections.picks(req.pa
 router.put("/home-sections/:id/picks", handle((req) => homeSections.setPicks(req.params.id, req.body?.productIds)));
 router.get("/home-sections/:id/preview", handle((req) => homeSections.preview(req.params.id)));
 router.patch("/categories/:slug", handle((req) => categories.update(req.params.slug, req.body)));
+router.post("/categories/:slug/move", handle((req) => categories.move(req.params.slug, req.body)));
 router.delete("/categories/:slug", handle((req) => categories.remove(req.params.slug)));
 router.post("/categories/:slug/reset", handle((req) => categories.reset(req.params.slug)));
 

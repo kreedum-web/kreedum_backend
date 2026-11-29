@@ -2,7 +2,7 @@ const Category = require("../../models/Category");
 const Product = require("../../models/Product");
 const HttpError = require("../../utils/httpError");
 const generateSlug = require("../../utils/generateSlug");
-const { CATEGORY_LOCKABLE } = require("../../utils/adminCategories");
+const { CATEGORY_LOCKABLE, moveBranch, movedProductPath } = require("../../utils/adminCategories");
 const { refreshVisibility } = require("../../utils/productVisibility");
 
 /**
@@ -10,6 +10,8 @@ const { refreshVisibility } = require("../../utils/productVisibility");
  *
  *   - create a category anywhere (top level, or under a category up to 3 levels)
  *   - rename, reorder, show / hide any category
+ *   - move any category (with its sub-categories and products) under another
+ *     one, or make it a top-level category
  *   - delete only categories made in the admin, when they hold no products
  *     and no sub-categories (Metro's categories can be hidden instead)
  *
@@ -186,6 +188,82 @@ class AdminCategoryService {
       if (changed.includes("isActive")) products = await refreshVisibility({ categoryPath: slug });
     }
     return { ...(await this.list()).find((c) => c.slug === slug), productsHidden: products.hidden, productsShown: products.shown };
+  }
+
+  /**
+   * Move a category, with everything under it, to a new place.
+   * body: { parentSlug }  the new parent's slug, or null / "" for top level.
+   *
+   * Its sub-categories come along (e.g. Accessories › Boxing & Punching Bags
+   * › Punching Bags becomes Boxing & Punching Bags › Punching Bags), and so
+   * do its products. Web addresses (/categories/<slug>) stay the same.
+   * Categories go 3 levels deep at most.
+   */
+  async move(slug, body = {}) {
+    const category = await this.#findOrFail(slug);
+    const parentSlug = body.parentSlug ? String(body.parentSlug) : null;
+    if ((category.parentSlug || null) === parentSlug) return (await this.list()).find((c) => c.slug === slug);
+
+    const all = await Category.find({}).lean();
+    const plain = all.map((c) => ({ slug: c.slug, name: c.name, level: c.level, parentSlug: c.parentSlug, path: c.path?.length ? [...c.path] : [c.slug], rootSlug: c.rootSlug }));
+    const reason = moveBranch(plain, slug, parentSlug);
+    if (reason) throw new HttpError(400, `Can't move "${category.name}" there: ${reason}.`);
+
+    const name = category.name.toLowerCase();
+    const sameName = all.find(
+      (c) => c.slug !== slug && (parentSlug ? c.parentSlug === parentSlug : c.level === 1) && c.name.toLowerCase() === name
+    );
+    if (sameName) throw new HttpError(409, `There's already a "${sameName.name}" there.`);
+
+    const oldPath = category.path?.length ? category.path : [slug];
+    const newBase = plain.find((c) => c.slug === slug).path;
+
+    // 1. The category and its sub-categories.
+    const before = new Map(all.map((c) => [c.slug, (c.path || []).join("/")]));
+    const branch = plain.filter((c) => before.get(c.slug) !== c.path.join("/") || c.slug === slug);
+    const siblings = all.filter((c) => (parentSlug ? c.parentSlug === parentSlug : c.level === 1));
+    await Category.bulkWrite(
+      branch.map((c) => {
+        const $set = { path: c.path, level: c.level, rootSlug: c.rootSlug };
+        const update = { $set };
+        if (c.slug === slug) {
+          // At the end of its new list, until reordered.
+          $set.displayOrder = Math.max(-1, ...siblings.map((x) => x.displayOrder || 0)) + 1;
+          if (parentSlug) $set.parentSlug = parentSlug;
+          else update.$unset = { parentSlug: 1 };
+          // Kept by the catalogue rebuild (Metro has it in its old place).
+          $set.adminLocked = [...new Set([...(category.adminLocked || []), "parentSlug", "displayOrder"])];
+        }
+        return { updateOne: { filter: { slug: c.slug }, update } };
+      })
+    );
+
+    // 2. Its products (and those of its sub-categories).
+    const products = await Product.find({ categoryPath: slug }, { categoryPath: 1 }).lean();
+    if (products.length) {
+      await Product.bulkWrite(
+        products.map((p) => {
+          const path = movedProductPath(p.categoryPath, slug, newBase);
+          return {
+            updateOne: {
+              filter: { _id: p._id },
+              update: { $set: { categoryPath: path, department: path[0] || "", parentCategory: path[1] || "", childCategory: path[2] || "" } },
+            },
+          };
+        })
+      );
+    }
+
+    // 3. Under a hidden category now? Its products follow (and the other way round).
+    const visibility = await refreshVisibility({ categoryPath: slug });
+    return {
+      ...(await this.list()).find((c) => c.slug === slug),
+      from: oldPath,
+      productsMoved: products.length,
+      subCategoriesMoved: branch.length - 1,
+      productsHidden: visibility.hidden,
+      productsShown: visibility.shown,
+    };
   }
 
   /** Only admin-made categories, empty and without sub-categories. */
