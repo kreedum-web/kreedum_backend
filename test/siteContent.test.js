@@ -26,6 +26,8 @@ function fakeModel(Model, rows = []) {
 }
 
 const HeroBanner = fakeModel(require("../src/models/HeroBanner"));
+// Contact details not saved yet (the website's usual ones are used).
+require("../src/models/SiteSetting").findOne = () => ({ lean: async () => null });
 const Announcement = fakeModel(require("../src/models/Announcement"));
 const Leader = fakeModel(require("../src/models/Leader"));
 const Client = fakeModel(require("../src/models/Client"));
@@ -140,7 +142,9 @@ test("API: nothing set up yet -> built-in banners and null sections", async () =
   assert.equal(banners.length, 3);
   assert.equal(banners[0].title, "Aerofit Premium Gym Equipment");
   assert.equal(banners[0].image, "");
-  assert.deepEqual(await service.getSiteContent(), { announcements: null, leaders: null, clients: null });
+  const { contact, ...sections } = await service.getSiteContent();
+  assert.deepEqual(sections, { announcements: null, leaders: null, clients: null });
+  assert.equal(contact.whatsappNumber, "917570002458");
 });
 
 test("API: only active content, in order, offers only between their dates", async () => {

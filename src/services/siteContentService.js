@@ -3,6 +3,7 @@ const Announcement = require("../models/Announcement");
 const Leader = require("../models/Leader");
 const Client = require("../models/Client");
 const defaults = require("../data/defaultSiteContent");
+const contactSettings = require("./contactSettingsService");
 
 const ORDER = { displayOrder: 1, createdAt: 1 };
 
@@ -43,12 +44,14 @@ class SiteContentService {
   }
 
   async getSiteContent() {
-    const [announcements, leaders, clients] = await Promise.all([
+    const [announcements, leaders, clients, contact] = await Promise.all([
       this.#activeOrNull(Announcement, (a) => ({ id: String(a._id), text: a.text, link: a.link })),
       this.#activeOrNull(Leader, (l) => ({ id: String(l._id), name: l.name, role: l.role, quote: l.quote, image: l.image })),
       this.#activeOrNull(Client, (c) => ({ id: String(c._id), name: c.name, image: c.image })),
+      // Phone, WhatsApp, email, address, stores, social links (set in the admin).
+      contactSettings.forWebsite(),
     ]);
-    return { announcements, leaders, clients };
+    return { announcements, leaders, clients, contact };
   }
 
   async #activeOrNull(Model, shape) {

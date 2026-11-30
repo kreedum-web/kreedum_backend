@@ -9,7 +9,9 @@ class SiteController {
   async getSiteContent(req, res) {
     try {
       const data = await siteContentService.getSiteContent();
-      res.set("Cache-Control", "public, max-age=300");
+      // Browsers may reuse it for 1 minute (contact details changed in the
+      // admin show within a minute).
+      res.set("Cache-Control", "public, max-age=60");
       return res.status(200).json({ success: true, message: "Site content fetched successfully.", data });
     } catch (error) {
       console.error("Site content error:", error);

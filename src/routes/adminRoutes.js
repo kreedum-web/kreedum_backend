@@ -5,6 +5,7 @@ const adminOnly = require("../middleware/adminOnly");
 const orders = require("../services/admin/adminOrderService");
 const products = require("../services/admin/adminProductService");
 const content = require("../services/admin/adminContentService");
+const contactSettings = require("../services/contactSettingsService");
 const stats = require("../services/admin/adminStatsService");
 const notifications = require("../services/admin/adminNotificationService");
 const carts = require("../services/admin/adminCartService");
@@ -242,6 +243,9 @@ router.post("/categories/:slug/reset", handle((req) => categories.reset(req.para
  *   patch: { summary: "Change one", tags: [Admin], security: [{ bearerAuth: [] }] }
  *   delete: { summary: "Delete one", tags: [Admin], security: [{ bearerAuth: [] }] }
  */
+// Contact details (phone, WhatsApp, email, address, stores, social links).
+router.get("/settings/contact", handle(() => contactSettings.forAdmin()));
+router.put("/settings/contact", handle((req) => contactSettings.save(req.body, req.admin?.email || req.user?.email || "")));
 router.get("/content/:kind", handle((req) => content.list(req.params.kind)));
 router.post("/content/:kind", handle((req) => content.save(req.params.kind, null, req.body)));
 router.put("/content/:kind/order", handle((req) => content.reorder(req.params.kind, req.body?.ids)));
