@@ -102,7 +102,7 @@ test("delete: only products added by hand", async (t) => {
   await assert.rejects(adminProducts.remove(metro._id), /Hide this one instead/);
 });
 
-test("edit a hand-made product's description and features; supplier products can't", async (t) => {
+test("edit description and features: hand-made products, and supplier products (kept by the sync)", async (t) => {
   fakeDatabase(t);
   const mine = await adminProducts.create({ name: "Skipping Rope", brand: "Kreedum", categorySlug: "walking-pads" });
   const edited = await adminProducts.update(mine.id, { descriptionText: "Steel cable.", features: ["Length: 3 m"] });
@@ -110,9 +110,46 @@ test("edit a hand-made product's description and features; supplier products can
   assert.deepEqual(edited.features, ["Length: 3 m"]);
   assert.deepEqual(edited.adminLocked, []);
 
-  const metro = await Product.create({ supplier: "metrosports", name: "Metro Mat", slug: "metro-mat", features: ["A"], adminLocked: [] });
-  const after = await adminProducts.update(metro._id, { features: ["B"] });
-  assert.deepEqual(after.features, ["A"], "supplier text comes from the supplier");
+  const metro = await Product.create({
+    supplier: "metrosports", name: "Metro Mat", slug: "metro-mat", sku: "MM-1", features: ["A"], adminLocked: [],
+    descriptionText: "", descriptionHtml: "<p>Thick <b>foam</b> mat.</p><ul><li>Non slip</li></ul>",
+  });
+  const seen = await adminProducts.get(String(metro._id));
+  assert.equal(seen.descriptionText, "Thick foam mat.\n• Non slip", "the supplier's HTML shown as text");
+
+  const unchanged = await adminProducts.update(metro._id, { descriptionText: seen.descriptionText, features: ["A"] });
+  assert.deepEqual(unchanged.adminLocked, [], "saving without changing the text locks nothing");
+
+  const after = await adminProducts.update(metro._id, { features: "Motor: 2 HP\nFoldable", descriptionText: "Thick mat.", sku: "X" });
+  assert.deepEqual(after.features, ["Motor: 2 HP", "Foldable"]);
+  assert.equal(after.descriptionText, "Thick mat.");
+  assert.equal(after.sku, "MM-1", "a supplier's SKU isn't changed");
+  const saved = await Product.findById(metro._id).lean();
+  assert.equal(saved.descriptionHtml, "", "the text is what the website shows");
+  assert.deepEqual(saved.specifications, { Motor: "2 HP" });
+  for (const f of ["descriptionText", "descriptionHtml", "features", "specifications", "highlights"]) {
+    assert.ok(after.adminLocked.includes(f), `${f} kept by the sync`);
+  }
+});
+
+test("catalogue sync keeps an edited description and specifications", () => {
+  const supplierCategories = [{ slug: "mats", name: "Mats", level: 1, path: ["mats"] }];
+  const existing = {
+    _id: "p1", supplier: "metrosports", sourceUrl: "https://metro/mat", slug: "metro-mat", isActive: true, visibility: "published",
+    brand: "X", brandSlug: "x", categoryPath: ["mats"], name: "Metro Mat",
+    descriptionText: "Our text.", descriptionHtml: "", features: ["Motor: 2 HP"], specifications: { Motor: "2 HP" }, highlights: ["Motor: 2 HP"],
+    adminLocked: ["descriptionText", "descriptionHtml", "features", "specifications", "highlights"],
+  };
+  const plan = planRebuild({
+    supplierCategories,
+    supplierProducts: [{ _id: "m1", supplier: "metrosports", url: "https://metro/mat", name: "Metro Mat", brand: "X", categorySlug: "mats", status: "active", sellingPrice: 100, descriptionText: "Supplier text.", descriptionHtml: "<p>Supplier</p>", features: ["Colour: Blue"] }],
+    existingProducts: [existing],
+  });
+  const $set = plan.products.find((p) => p.existing?._id === "p1").update.$set;
+  assert.equal($set.descriptionText, "Our text.");
+  assert.equal($set.descriptionHtml, "");
+  assert.deepEqual($set.features, ["Motor: 2 HP"]);
+  assert.deepEqual($set.specifications, { Motor: "2 HP" });
 });
 
 test("catalogue rebuild leaves hand-made products alone and counts them in the menu", () => {

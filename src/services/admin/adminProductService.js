@@ -51,20 +51,54 @@ const EDITABLE = {
   displayOrder: (v) => Number(v) || 0,
 };
 
+// Description and the feature / specification lines: what the catalogue
+// rebuild writes for them (all kept together when the admin edits them).
+const TEXT_FIELDS = [
+  "descriptionText", "descriptionHtml", "features", "highlights", "specifications",
+  "warranty", "maxUserWeight", "dimensions", "weight",
+];
+
 // Fields the catalogue rebuild writes; changing them locks them.
 const REBUILD_FIELDS = [
   "name", "mrp", "sellingPrice", "discountPercent", "maxPrice", "variants",
   "isActive", "visibility", "hiddenBy", "images", "thumbnail",
   "brand", "brandSlug", "categoryPath", "department", "parentCategory", "childCategory",
+  ...TEXT_FIELDS,
 ];
 
-// Extra fields for products added by hand (the rebuild doesn't write them for
-// those, so they need no lock).
-const MANUAL_EDITABLE = {
-  sku: (v) => String(v || "").trim().slice(0, 60),
-  descriptionText: (v) => String(v || "").trim().slice(0, 5000),
+// Description and features: editable on every product (supplier products
+// keep the edit when the catalogue syncs).
+const TEXT_EDITABLE = {
+  descriptionText: (v) => String(v || "").replace(/\r\n/g, "\n").trim().slice(0, 5000),
   features: (v) => linesOf(v),
 };
+// SKU: only on products added by hand (a supplier's SKU identifies its product).
+const MANUAL_EDITABLE = {
+  sku: (v) => String(v || "").trim().slice(0, 60),
+  ...TEXT_EDITABLE,
+};
+
+/** A supplier's HTML description as plain text with line breaks (for editing). */
+function htmlToText(html) {
+  return String(html || "")
+    .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6])\s*\/?>/gi, "\n")
+    .replace(/<li[^>]*>/gi, "• ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** The description as the admin sees it: the text, or the supplier's HTML turned into text. */
+const editableDescription = (p) => p.descriptionText || htmlToText(p.descriptionHtml);
 
 /** "Motor: 2 HP\nFoldable" or ["Motor: 2 HP", "Foldable"] -> ["Motor: 2 HP", "Foldable"] */
 function linesOf(value) {
@@ -492,7 +526,7 @@ class AdminProductService {
       badge: product.badge, displayOrder: product.displayOrder, visibility: product.visibility,
       isActive: product.isActive, hiddenBy: product.hiddenBy, sourceUrl: product.sourceUrl,
       categoryPath: product.categoryPath || [], brandSlug: product.brandSlug, supplier: product.supplier,
-      manual: isManual(product), descriptionText: product.descriptionText || "", features: product.features || [],
+      manual: isManual(product), descriptionText: editableDescription(product), features: product.features || [],
       updatedAt: product.updatedAt };
   }
 
@@ -519,16 +553,24 @@ class AdminProductService {
       }
     }
 
-    if (isManual(product)) {
-      for (const [field, clean] of Object.entries(MANUAL_EDITABLE)) {
-        if (body[field] === undefined) continue;
-        const value = clean(body[field]);
-        if (JSON.stringify(product[field] ?? "") !== JSON.stringify(value)) {
-          product[field] = value;
-          changed.add(field);
-        }
+    // Description, features & specifications (all products); SKU (added here only).
+    for (const [field, clean] of Object.entries(isManual(product) ? MANUAL_EDITABLE : TEXT_EDITABLE)) {
+      if (body[field] === undefined) continue;
+      const value = clean(body[field]);
+      const current = field === "descriptionText" ? editableDescription(product) : product[field];
+      if (JSON.stringify(current ?? "") !== JSON.stringify(value)) {
+        product[field] = value;
+        changed.add(field);
       }
-      if (changed.has("features")) applyFeatures(product);
+    }
+    if (changed.has("descriptionText") && product.descriptionHtml) {
+      // The website shows the text from now on: the supplier's HTML version goes.
+      product.descriptionHtml = "";
+      changed.add("descriptionHtml");
+    }
+    if (changed.has("features")) {
+      applyFeatures(product);
+      ["highlights", "specifications", "warranty", "maxUserWeight", "dimensions", "weight"].forEach((f) => changed.add(f));
     }
 
     if (body.live !== undefined) {
@@ -580,7 +622,7 @@ class AdminProductService {
       const categories = await Category.find({ slug: { $in: product.categoryPath || [] } }, { slug: 1, name: 1 }).lean();
       product.searchKeywords = searchKeywordsFor(product, new Map(categories.map((c) => [c.slug, c])));
     }
-    if (isManual(product) && ["name", "descriptionText", "brand", "categoryPath"].some((f) => changed.has(f))) {
+    if (["name", "descriptionText", "brand", "categoryPath"].some((f) => changed.has(f)) && (isManual(product) || changed.has("descriptionText"))) {
       product.seo = seoFor(product);
     }
 
