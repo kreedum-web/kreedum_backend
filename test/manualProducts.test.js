@@ -62,7 +62,8 @@ test("add a product by hand: live in its category, specs from feature lines, no 
   assert.equal(product.slug, "aerofit-walking-pad-wp-1-wp-1");
   assert.equal(product.stockStatus, "in_stock");
   assert.deepEqual(product.adminLocked, [], "nothing to protect from the rebuild");
-  assert.deepEqual(product.features, ["Motor: 2 HP", "Foldable", "Warranty: 1 year"]);
+  assert.deepEqual(product.features, ["Foldable"], "the Name: value lines are in the table");
+  assert.deepEqual(product.specifications.slice(0, 2), [{ name: "Motor", value: "2 HP" }, { name: "Warranty", value: "1 year" }]);
   assert.deepEqual(calls.categoryInc, [[["cardio", "walking-pads"], 1]], "menu counts include it");
 
   const saved = await Product.findById(product.id);
@@ -105,9 +106,9 @@ test("delete: only products added by hand", async (t) => {
 test("edit description and features: hand-made products, and supplier products (kept by the sync)", async (t) => {
   fakeDatabase(t);
   const mine = await adminProducts.create({ name: "Skipping Rope", brand: "Kreedum", categorySlug: "walking-pads" });
-  const edited = await adminProducts.update(mine.id, { descriptionText: "Steel cable.", features: ["Length: 3 m"] });
+  const edited = await adminProducts.update(mine.id, { descriptionText: "Steel cable.", features: "Length: 3 m" });
   assert.equal(edited.descriptionText, "Steel cable.");
-  assert.deepEqual(edited.features, ["Length: 3 m"]);
+  assert.deepEqual(edited.specifications[0], { name: "Length", value: "3 m" });
   assert.deepEqual(edited.adminLocked, []);
 
   const metro = await Product.create({
@@ -117,11 +118,12 @@ test("edit description and features: hand-made products, and supplier products (
   const seen = await adminProducts.get(String(metro._id));
   assert.equal(seen.descriptionText, "Thick foam mat.\n• Non slip", "the supplier's HTML shown as text");
 
-  const unchanged = await adminProducts.update(metro._id, { descriptionText: seen.descriptionText, features: ["A"] });
+  const unchanged = await adminProducts.update(metro._id, { descriptionText: seen.descriptionText, features: "A" });
   assert.deepEqual(unchanged.adminLocked, [], "saving without changing the text locks nothing");
 
   const after = await adminProducts.update(metro._id, { features: "Motor: 2 HP\nFoldable", descriptionText: "Thick mat.", sku: "X" });
-  assert.deepEqual(after.features, ["Motor: 2 HP", "Foldable"]);
+  assert.deepEqual(after.features, ["Foldable"]);
+  assert.deepEqual(after.specifications[0], { name: "Motor", value: "2 HP" });
   assert.equal(after.descriptionText, "Thick mat.");
   assert.equal(after.sku, "MM-1", "a supplier's SKU isn't changed");
   const saved = await Product.findById(metro._id).lean();
@@ -174,4 +176,63 @@ test("catalogue rebuild leaves hand-made products alone and counts them in the m
   assert.deepEqual(plan.brands.find((b) => b.slug === "kreedum"), { slug: "kreedum", name: "Kreedum", productCount: 1 });
   assert.ok(!plan.staleBrands.includes("kreedum"), "its brand stays on");
   assert.equal(plan.summary.untouchedProducts, 1);
+});
+
+test("highlights, features and the specifications table are saved separately", async (t) => {
+  fakeDatabase(t);
+  const made = await adminProducts.create({
+    name: "Hex Dumbbell", brand: "Kreedum", categorySlug: "walking-pads",
+    highlights: ["Rubber coated", " ", "• Knurled handle"],
+    features: ["Hexagon shape stops it rolling away"],
+    specifications: [
+      { name: "Material", value: "Cast iron, rubber" },
+      { name: "Country of Origin:", value: "India" },
+      { name: "", value: "" },
+      { name: "Warranty", value: "6 months" },
+    ],
+  });
+  assert.deepEqual(made.highlights, ["Rubber coated", "Knurled handle"]);
+  assert.deepEqual(made.features, ["Hexagon shape stops it rolling away"]);
+  assert.deepEqual(made.specifications, [
+    { name: "Material", value: "Cast iron, rubber" },
+    { name: "Country of Origin", value: "India" },
+    { name: "Warranty", value: "6 months" },
+  ]);
+  const saved = await Product.findById(made.id).lean();
+  assert.equal(saved.warranty, "6 months", "fills the product's own fields too");
+  assert.equal(saved.countryOfOrigin, "India");
+
+  await assert.rejects(adminProducts.update(made.id, { specifications: [{ name: "Size", value: "" }] }), /needs a value/);
+  await assert.rejects(adminProducts.update(made.id, { specifications: [{ name: "A", value: "1" }, { name: "a", value: "2" }] }), /twice/);
+
+  const after = await adminProducts.update(made.id, { specifications: [{ name: "Material", value: "Cast iron" }] });
+  assert.deepEqual(after.specifications, [{ name: "Material", value: "Cast iron" }]);
+  const again = await Product.findById(made.id).lean();
+  assert.equal(again.warranty, "", "a removed row empties its field");
+  assert.equal(again.countryOfOrigin, "");
+});
+
+test("a Metro product: the table starts from its feature lines; saving it unchanged locks nothing", async (t) => {
+  fakeDatabase(t);
+  const metro = await Product.create({
+    supplier: "metrosports", name: "Treadmill", slug: "tm", features: ["Motor: 2 HP", "Foldable", "Speed: 1-14 km/h"],
+    highlights: ["Foldable", "Motor: 2 HP"], countryOfOrigin: "India", adminLocked: [],
+  });
+  const seen = await adminProducts.get(String(metro._id));
+  assert.deepEqual(seen.specifications, [
+    { name: "Motor", value: "2 HP" },
+    { name: "Speed", value: "1-14 km/h" },
+    { name: "Country of Origin", value: "India" },
+  ]);
+  assert.deepEqual(seen.features, ["Foldable"]);
+
+  const same = await adminProducts.update(metro._id, { highlights: seen.highlights, features: seen.features, specifications: seen.specifications });
+  assert.deepEqual(same.adminLocked, []);
+
+  const edited = await adminProducts.update(metro._id, { specifications: [...seen.specifications, { name: "Max User Weight", value: "110 kg" }] });
+  const saved = await Product.findById(metro._id).lean();
+  assert.equal(saved.maxUserWeight, "110 kg");
+  assert.deepEqual(saved.features, ["Foldable"], "spec lines leave Features once the table is saved");
+  assert.equal(saved.specifications.Motor, "2 HP");
+  for (const f of ["specifications", "features", "maxUserWeight"]) assert.ok(edited.adminLocked.includes(f), f);
 });

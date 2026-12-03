@@ -55,7 +55,7 @@ const EDITABLE = {
 // rebuild writes for them (all kept together when the admin edits them).
 const TEXT_FIELDS = [
   "descriptionText", "descriptionHtml", "features", "highlights", "specifications",
-  "warranty", "maxUserWeight", "dimensions", "weight",
+  "warranty", "maxUserWeight", "dimensions", "weight", "countryOfOrigin",
 ];
 
 // Fields the catalogue rebuild writes; changing them locks them.
@@ -99,6 +99,81 @@ function htmlToText(html) {
 
 /** The description as the admin sees it: the text, or the supplier's HTML turned into text. */
 const editableDescription = (p) => p.descriptionText || htmlToText(p.descriptionHtml);
+
+// ---------------------------------------------------------------------------
+// Highlights, features and the specifications table
+//
+//   highlights      short key points            ["Foldable", "2 HP motor"]
+//   features        longer selling points       ["Shock absorption protects your knees"]
+//   specifications  Name | Value table          { "Motor": "2 HP", "Country of Origin": "India" }
+//
+// SKU and Brand are shown in the website's table automatically. A few rows
+// also fill the product's own fields (used by filters and older pages).
+const SPEC_FIELDS = {
+  countryOfOrigin: ["country of origin", "origin"],
+  warranty: ["warranty"],
+  weight: ["weight", "product weight", "net weight"],
+  dimensions: ["dimensions", "size", "assembled dimensions"],
+  maxUserWeight: ["max user weight", "maximum user weight", "max weight capacity", "user weight"],
+};
+const SPEC_LABEL = { countryOfOrigin: "Country of Origin", warranty: "Warranty", weight: "Weight", dimensions: "Dimensions", maxUserWeight: "Max User Weight" };
+const SPEC_LINE = /^([^:]{1,40}):\s*(.+)$/; // "Motor: 2 HP"
+const keyOf = (name) => String(name || "").trim().toLowerCase();
+const tidy = (v, max) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+
+/** The specification rows the admin sees, in order. */
+function specRowsOf(p) {
+  let entries = Object.entries(p.specifications || {}).filter(([k, v]) => k && v);
+  if (!entries.length) entries = Object.entries(extractSpecifications(p.features || []).specifications);
+  const rows = entries.map(([name, value]) => ({ name, value: String(value) }));
+  const have = new Set(rows.map((r) => keyOf(r.name)));
+  for (const [field, names] of Object.entries(SPEC_FIELDS)) {
+    if (p[field] && !names.some((n) => have.has(n))) rows.push({ name: SPEC_LABEL[field], value: p[field] });
+  }
+  return rows;
+}
+
+/** Feature lines without the "Name: value" ones that are in the specifications table. */
+function plainFeatures(p, rows = specRowsOf(p)) {
+  const names = new Set(rows.map((r) => keyOf(r.name)));
+  return (p.features || []).filter((line) => {
+    const m = SPEC_LINE.exec(String(line));
+    return !(m && names.has(keyOf(m[1])));
+  });
+}
+
+/** A list of short lines from the admin (array, or text with one per line). */
+function cleanList(value, { max = 40, length = 300 } = {}) {
+  const lines = Array.isArray(value) ? value : String(value || "").split("\n");
+  return lines.map((l) => tidy(String(l).replace(/^[\s•*-]+/, ""), length)).filter(Boolean).slice(0, max);
+}
+
+/** [{ name, value }] from the admin, checked. */
+function cleanSpecRows(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const out = [];
+  const seen = new Set();
+  for (const row of list) {
+    const name = tidy(row?.name, 40).replace(/:$/, "");
+    const value = tidy(row?.value, 300);
+    if (!name && !value) continue;
+    if (!name) throw new HttpError(400, `Specification "${value}" needs a name (e.g. Motor).`);
+    if (!value) throw new HttpError(400, `Specification "${name}" needs a value, or remove the row.`);
+    if (seen.has(keyOf(name))) throw new HttpError(400, `Specification "${name}" is there twice.`);
+    seen.add(keyOf(name));
+    out.push({ name, value });
+  }
+  if (out.length > 50) throw new HttpError(400, "Up to 50 specification rows.");
+  return out;
+}
+
+/** Save the table on the product, and the rows that fill its own fields. */
+function applySpecRows(product, rows) {
+  product.specifications = Object.fromEntries(rows.map((r) => [r.name, r.value]));
+  for (const [field, names] of Object.entries(SPEC_FIELDS)) {
+    product[field] = rows.find((r) => names.includes(keyOf(r.name)))?.value || "";
+  }
+}
 
 /** "Motor: 2 HP\nFoldable" or ["Motor: 2 HP", "Foldable"] -> ["Motor: 2 HP", "Foldable"] */
 function linesOf(value) {
@@ -526,7 +601,8 @@ class AdminProductService {
       badge: product.badge, displayOrder: product.displayOrder, visibility: product.visibility,
       isActive: product.isActive, hiddenBy: product.hiddenBy, sourceUrl: product.sourceUrl,
       categoryPath: product.categoryPath || [], brandSlug: product.brandSlug, supplier: product.supplier,
-      manual: isManual(product), descriptionText: editableDescription(product), features: product.features || [],
+      manual: isManual(product), descriptionText: editableDescription(product),
+      highlights: product.highlights || [], features: plainFeatures(product), specifications: specRowsOf(product),
       updatedAt: product.updatedAt };
   }
 
@@ -556,6 +632,7 @@ class AdminProductService {
     // Description, features & specifications (all products); SKU (added here only).
     for (const [field, clean] of Object.entries(isManual(product) ? MANUAL_EDITABLE : TEXT_EDITABLE)) {
       if (body[field] === undefined) continue;
+      if (field === "features" && Array.isArray(body.features)) continue; // the list editor: see #applyDetails
       const value = clean(body[field]);
       const current = field === "descriptionText" ? editableDescription(product) : product[field];
       if (JSON.stringify(current ?? "") !== JSON.stringify(value)) {
@@ -568,7 +645,11 @@ class AdminProductService {
       product.descriptionHtml = "";
       changed.add("descriptionHtml");
     }
-    if (changed.has("features")) {
+    // Highlights / features / specifications table, each on its own.
+    if (["highlights", "specifications"].some((k) => body[k] !== undefined) || Array.isArray(body.features)) {
+      this.#applyDetails(product, body, changed);
+    } else if (changed.has("features")) {
+      // Older admin pages: "Name: value" feature lines become the specifications.
       applyFeatures(product);
       ["highlights", "specifications", "warranty", "maxUserWeight", "dimensions", "weight"].forEach((f) => changed.add(f));
     }
@@ -719,6 +800,37 @@ class AdminProductService {
    *         options?, variants? (versions with their own price, see cleanManualOptions) }
    * No price (0) = "Price on enquiry". Photos are added afterwards with addImage.
    */
+  /** Highlights, features (lists) and the specifications table, compared with what the admin was shown. */
+  #applyDetails(product, body, changed) {
+    const rows = specRowsOf(product);
+    if (body.highlights !== undefined) {
+      const highlights = cleanList(body.highlights, { max: 12, length: 200 });
+      if (JSON.stringify(highlights) !== JSON.stringify(product.highlights || [])) {
+        product.highlights = highlights;
+        changed.add("highlights");
+      }
+    }
+    if (Array.isArray(body.features)) {
+      const features = cleanList(body.features, { max: 40, length: 300 });
+      if (JSON.stringify(features) !== JSON.stringify(plainFeatures(product, rows))) {
+        product.features = features;
+        changed.add("features");
+      }
+    }
+    if (body.specifications !== undefined) {
+      const next = cleanSpecRows(body.specifications);
+      if (JSON.stringify(next) !== JSON.stringify(rows)) {
+        applySpecRows(product, next);
+        ["specifications", ...Object.keys(SPEC_FIELDS)].forEach((f) => changed.add(f));
+        // Features that were really "Name: value" specification lines: now in the table.
+        if (!changed.has("features")) {
+          product.features = plainFeatures(product, rows);
+          changed.add("features");
+        }
+      }
+    }
+  }
+
   async create(body = {}) {
     const name = EDITABLE.name(body.name);
     if (!body.brand) throw new HttpError(400, "Choose or type a brand.");
@@ -747,14 +859,21 @@ class AdminProductService {
       stockStatus,
       availabilityMessage: EDITABLE.availabilityMessage(body.availabilityMessage) || "Contact Kreedum Sports for product availability.",
       descriptionText: MANUAL_EDITABLE.descriptionText(body.descriptionText),
-      features: MANUAL_EDITABLE.features(body.features),
+      features: Array.isArray(body.features) ? [] : MANUAL_EDITABLE.features(body.features),
       isActive: false, // counted in when it goes live below
       visibility: "hidden",
       hiddenBy: "admin",
       lastSyncedAt: new Date(),
     });
     try {
-      applyFeatures(product);
+      if (["highlights", "specifications"].some((k) => body[k] !== undefined) || Array.isArray(body.features)) {
+        product.features = [];
+        product.highlights = cleanList(body.highlights, { max: 12, length: 200 });
+        product.features = cleanList(body.features, { max: 40, length: 300 });
+        applySpecRows(product, cleanSpecRows(body.specifications));
+      } else {
+        applyFeatures(product);
+      }
       await product.save();
     clearHomeCache(); // home page rows show the change straight away
       // Brand, category, search words, SEO and on/off go through the normal edit.

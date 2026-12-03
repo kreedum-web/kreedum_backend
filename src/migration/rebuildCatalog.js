@@ -536,7 +536,7 @@ async function main() {
       brand: 1, brandSlug: 1, department: 1, parentCategory: 1, childCategory: 1, categoryPath: 1,
       // description & specifications edited in the admin
       descriptionText: 1, descriptionHtml: 1, features: 1, highlights: 1, specifications: 1,
-      warranty: 1, maxUserWeight: 1, dimensions: 1, weight: 1,
+      warranty: 1, maxUserWeight: 1, dimensions: 1, weight: 1, countryOfOrigin: 1,
     }).lean(),
     // Full documents: admin-made categories and admin edits are kept.
     Category.find({}).lean(),
