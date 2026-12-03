@@ -6,6 +6,10 @@ const Enquiry = require("../../models/Enquiry");
 const Product = require("../../models/Product");
 const PageView = require("../../models/PageView");
 const Cart = require("../../models/Cart");
+const Category = require("../../models/Category");
+const Brand = require("../../models/Brand");
+const SearchLog = require("../../models/SearchLog");
+const { regionName } = require("../../utils/visitorLocation");
 const HttpError = require("../../utils/httpError");
 const { indiaDay, indiaDayStart } = require("../trackingService");
 
@@ -152,8 +156,10 @@ class AdminStatsService {
       ]),
     ]);
 
+    const insights = await this.insights(match, indiaDayStart(list[0]));
     return {
       days: span,
+      ...insights,
       totals: { visitors: totals[0]?.visitors || 0, pageViews: totals[0]?.views || 0 },
       byDay: fillDays(list, byDay, (r) => ({ visitors: r?.visitors || 0, pageViews: r?.views || 0 })),
       topPages: topPages.map((p) => ({ path: p._id, views: p.views, visitors: p.visitors })),
@@ -162,6 +168,110 @@ class AdminStatsService {
       liveNow: {
         visitors: live.reduce((sum, p) => sum + p.visitors, 0),
         pages: live.map((p) => ({ path: p._id, visitors: p.visitors })),
+      },
+    };
+  }
+
+  /**
+   * The Traffic page's "who / what" part, for page views matching `match`:
+   * where visitors are, most viewed products / categories / brands, most
+   * searched words, and time spent. Location and time exist only for visits
+   * after this was added (older ones are left out of those numbers).
+   */
+  async insights(match, since) {
+    const avgTime = { $avg: { $cond: [{ $gt: ["$durationMs", 0] }, "$durationMs", null] } };
+    const byPage = (pattern, limit = 10) =>
+      PageView.aggregate([
+        { $match: { ...match, path: pattern } },
+        { $group: { _id: "$path", views: { $sum: 1 }, visitors: { $addToSet: "$visitorId" }, avgMs: avgTime } },
+        { $project: { views: 1, avgMs: 1, visitors: { $size: "$visitors" } } },
+        { $sort: { views: -1 } },
+        { $limit: limit },
+      ]);
+    const located = { ...match, country: { $nin: ["", null] } };
+
+    const [states, cities, countries, products, categories, brands, searches, visits, pageTime] = await Promise.all([
+      PageView.aggregate([
+        { $match: { ...located, country: "IN", region: { $nin: ["", null] } } },
+        { $group: { _id: "$region", visitors: { $addToSet: "$visitorId" }, views: { $sum: 1 } } },
+        { $project: { views: 1, visitors: { $size: "$visitors" } } },
+        { $sort: { visitors: -1 } },
+        { $limit: 15 },
+      ]),
+      PageView.aggregate([
+        { $match: { ...located, city: { $nin: ["", null] } } },
+        { $group: { _id: { city: "$city", region: "$region", country: "$country" }, visitors: { $addToSet: "$visitorId" } } },
+        { $project: { visitors: { $size: "$visitors" } } },
+        { $sort: { visitors: -1 } },
+        { $limit: 15 },
+      ]),
+      PageView.aggregate([
+        { $match: located },
+        { $group: { _id: "$country", visitors: { $addToSet: "$visitorId" } } },
+        { $project: { visitors: { $size: "$visitors" } } },
+        { $sort: { visitors: -1 } },
+        { $limit: 10 },
+      ]),
+      byPage(/^\/products\/[^/]+$/),
+      byPage(/^\/categories\/[^/]+$/),
+      byPage(/^\/brands\/[^/]+$/, 8),
+      SearchLog.aggregate([
+        { $match: { at: { $gte: since } } },
+        { $group: { _id: "$term", searches: { $sum: 1 }, noResults: { $sum: { $cond: [{ $eq: ["$results", 0] }, 1, 0] } } } },
+        { $sort: { searches: -1 } },
+        { $limit: 10 },
+      ]),
+      // Visits (tab sessions) with time measured.
+      PageView.aggregate([
+        { $match: { ...match, sessionId: { $nin: ["", null] } } },
+        { $group: { _id: "$sessionId", ms: { $sum: "$durationMs" }, pages: { $sum: 1 } } },
+        { $match: { ms: { $gt: 0 } } },
+        { $group: { _id: null, visits: { $sum: 1 }, avgMs: { $avg: "$ms" }, avgPages: { $avg: "$pages" }, totalMs: { $sum: "$ms" } } },
+      ]),
+      PageView.aggregate([{ $match: { ...match, durationMs: { $gt: 0 } } }, { $group: { _id: null, avgMs: { $avg: "$durationMs" }, pages: { $sum: 1 } } }]),
+    ]);
+
+    // Names and pictures for the slugs in the page addresses.
+    const slugOf = (row) => decodeURIComponent(row._id.split("/").pop());
+    const [productDocs, categoryDocs, brandDocs] = await Promise.all([
+      Product.find({ slug: { $in: products.map(slugOf) } }, { name: 1, slug: 1, brand: 1, thumbnail: 1, images: 1, sellingPrice: 1 }).lean(),
+      Category.find({ slug: { $in: categories.map(slugOf) } }, { name: 1, slug: 1, path: 1 }).lean(),
+      Brand.find({ slug: { $in: brands.map(slugOf) } }, { name: 1, slug: 1 }).lean(),
+    ]);
+    const bySlug = (docs) => new Map(docs.map((d) => [d.slug, d]));
+    const productMap = bySlug(productDocs);
+    const categoryMap = bySlug(categoryDocs);
+    const brandMap = bySlug(brandDocs);
+    const seconds = (ms) => (ms ? Math.round(ms / 1000) : null);
+    const row = (r, doc, extra = {}) => ({
+      slug: slugOf(r),
+      path: r._id,
+      name: doc?.name || slugOf(r),
+      views: r.views,
+      visitors: r.visitors,
+      avgSeconds: seconds(r.avgMs),
+      ...extra,
+    });
+
+    return {
+      locations: {
+        states: states.map((r) => ({ code: r._id, name: regionName("IN", r._id), visitors: r.visitors, views: r.views })),
+        cities: cities.map((r) => ({ city: r._id.city, region: regionName(r._id.country, r._id.region), country: r._id.country, visitors: r.visitors })),
+        countries: countries.map((r) => ({ country: r._id, visitors: r.visitors })),
+      },
+      topProducts: products.map((r) => {
+        const p = productMap.get(slugOf(r));
+        return row(r, p, { brand: p?.brand || "", image: p?.thumbnail || p?.images?.[0] || "", price: p?.sellingPrice || 0, missing: !p });
+      }),
+      topCategories: categories.map((r) => row(r, categoryMap.get(slugOf(r)))),
+      topBrands: brands.map((r) => row(r, brandMap.get(slugOf(r)))),
+      topSearches: searches.map((r) => ({ term: r._id, searches: r.searches, noResults: r.noResults })),
+      time: {
+        visits: visits[0]?.visits || 0,
+        avgVisitSeconds: seconds(visits[0]?.avgMs),
+        avgPagesPerVisit: visits[0] ? Math.round(visits[0].avgPages * 10) / 10 : null,
+        totalHours: visits[0] ? Math.round((visits[0].totalMs / 3600000) * 10) / 10 : 0,
+        avgPageSeconds: seconds(pageTime[0]?.avgMs),
       },
     };
   }

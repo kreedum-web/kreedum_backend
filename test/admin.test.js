@@ -237,18 +237,23 @@ test("tracking helpers: device, referrer, path, India date", () => {
   assert.equal(indiaDay(new Date("2026-11-18T20:00:00Z")), "2026-11-19"); // 1:30 am in India
 });
 
-test("POST /api/v1/track saves a view, ignores bots and bad ids, always answers 204", async (t) => {
+test("POST /api/v1/track saves a view (with its visit), ignores bots and bad ids, answers with its id", async (t) => {
   const views = [];
-  t.mock.method(PageView, "create", async (doc) => { views.push(doc); return doc; });
+  t.mock.method(PageView, "create", async (doc) => { views.push(doc); return { ...doc, _id: "6650a1b2c3d4e5f6a7b8c9d0" }; });
 
-  const res = await request("POST", "/api/v1/track", { body: { visitorId: "visitor-12345678", path: "/brands?x=1", referrer: "https://instagram.com/" } });
-  assert.equal(res.status, 204);
+  const res = await request("POST", "/api/v1/track", { body: { visitorId: "visitor-12345678", sessionId: "visit-abcdefgh", path: "/brands?x=1", referrer: "https://instagram.com/" } });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.id, "6650a1b2c3d4e5f6a7b8c9d0");
   assert.equal(views.length, 1);
   assert.equal(views[0].path, "/brands");
+  assert.equal(views[0].sessionId, "visit-abcdefgh");
   assert.equal(views[0].referrer, "instagram.com");
   assert.equal(views[0].device, "mobile");
+  assert.equal(views[0].ip, undefined, "the internet address is never saved");
 
-  assert.equal((await request("POST", "/api/v1/track", { body: { visitorId: "x", path: "/" } })).status, 204);
-  assert.equal(await recordView({ visitorId: "visitor-12345678", path: "/" }, { userAgent: "Googlebot/2.1" }), false);
+  const bad = await request("POST", "/api/v1/track", { body: { visitorId: "x", path: "/" } });
+  assert.equal(bad.status, 200);
+  assert.equal(bad.body.id, null);
+  assert.equal(await recordView({ visitorId: "visitor-12345678", path: "/" }, { userAgent: "Googlebot/2.1" }), null);
   assert.equal(views.length, 1);
 });

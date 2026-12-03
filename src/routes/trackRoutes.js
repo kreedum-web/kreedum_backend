@@ -2,7 +2,7 @@ const express = require("express");
 const router = express.Router();
 
 const rateLimit = require("../middleware/rateLimit");
-const { recordView } = require("../services/trackingService");
+const { recordView, recordTime } = require("../services/trackingService");
 
 /**
  * @swagger
@@ -27,12 +27,33 @@ router.post(
   "/",
   rateLimit({ name: "track", max: 120, minutes: 1, message: "Too many requests." }),
   async (req, res) => {
+    let id = null;
     try {
-      await recordView(req.body || {}, { userAgent: req.get("user-agent") || "" });
+      id = await recordView(req.body || {}, { userAgent: req.get("user-agent") || "", ip: req.ip });
     } catch (error) {
       console.error("Page view not saved:", error.message);
     }
-    // Always "fine": the website never waits on or reacts to tracking.
+    // Always "fine": the website never waits on or reacts to tracking. The
+    // id lets it send the time spent on the page afterwards.
+    res.status(200).json({ id });
+  }
+);
+
+/**
+ * Time spent on a page: { id, visitorId, ms }. Sent with
+ * navigator.sendBeacon as plain text (works while the tab is closing).
+ */
+router.post(
+  "/time",
+  express.text({ type: "*/*", limit: "2kb" }),
+  rateLimit({ name: "track-time", max: 240, minutes: 1, message: "Too many requests." }),
+  async (req, res) => {
+    try {
+      const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+      await recordTime(body);
+    } catch {
+      // bad body or database hiccup: ignore, tracking only
+    }
     res.status(204).end();
   }
 );

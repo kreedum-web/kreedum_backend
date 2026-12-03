@@ -330,6 +330,101 @@ class AdminProductService {
     return { matched, changed: matched - already, already, dryRun };
   }
 
+  /**
+   * Move every product matching the Products page filters (all pages) to
+   * one category, like choosing it on each product.
+   * body: { filters, categorySlug, dryRun? }  dryRun: only count.
+   * Metro products keep the new category when the catalogue syncs. A hidden
+   * category keeps its new products hidden (and they come back with it).
+   */
+  async bulkSetCategory({ filters = {}, categorySlug, dryRun = false } = {}) {
+    if (!FILTER_KEYS.some((k) => String(filters[k] || "").trim())) {
+      throw new HttpError(400, "Choose at least one filter first (brand, category, search…), so this can't change the whole catalogue by mistake.");
+    }
+    const category = await Category.findOne({ slug: String(categorySlug || "") }).lean();
+    if (!category) throw new HttpError(400, "Choose the category to move them to.");
+    const path = category.path?.length ? category.path : [category.slug];
+
+    const products = await Product.find(productFilter(filters), {
+      supplier: 1, name: 1, sku: 1, brand: 1, brandSlug: 1, categoryPath: 1, isActive: 1, visibility: 1, hiddenBy: 1, adminLocked: 1,
+    }).lean();
+    const moving = products.filter((p) => JSON.stringify(p.categoryPath || []) !== JSON.stringify(path));
+    const result = { matched: products.length, changed: moving.length, already: products.length - moving.length, hidden: 0, category: category.name, dryRun };
+    if (dryRun || !moving.length) return result;
+
+    const [context, pathCategories] = await Promise.all([
+      visibilityContext(),
+      Category.find({ slug: { $in: path } }, { slug: 1, name: 1 }).lean(),
+    ]);
+    const names = new Map(pathCategories.map((c) => [c.slug, c]));
+    const placed = { categoryPath: path, department: path[0] || "", parentCategory: path[1] || "", childCategory: path[2] || "" };
+    const writes = moving.map((p) => {
+      const after = { ...p, ...placed };
+      reconcileVisibility(after, context); // hidden category: hidden with it (and back with it)
+      if (isLive(p) && !isLive(after)) result.hidden++;
+      const $set = {
+        ...placed,
+        isActive: after.isActive,
+        visibility: after.visibility,
+        hiddenBy: after.hiddenBy,
+        searchKeywords: searchKeywordsFor(after, names),
+      };
+      const update = { $set };
+      // Kept when the catalogue syncs (products added here have nothing to protect).
+      if (!isManual(p)) update.$addToSet = { adminLocked: { $each: ["categoryPath", "department", "parentCategory", "childCategory"] } };
+      return { updateOne: { filter: { _id: p._id }, update } };
+    });
+    await Product.bulkWrite(writes);
+    await recountProducts();
+    clearHomeCache();
+    return result;
+  }
+
+  /**
+   * A copy of a product, to add a similar one quickly (e.g. the same
+   * dumbbell in another weight or colour). The copy is a product added
+   * here: name "… (copy)", same brand, category, prices, options, photos,
+   * description and details; hidden from the website until it's edited and
+   * switched on. The original isn't changed.
+   */
+  async duplicate(productId) {
+    checkId(productId);
+    const original = await Product.findById(productId).lean();
+    if (!original) throw new HttpError(404, "Product not found.");
+
+    const name = `${original.name} (copy)`.slice(0, 200);
+    const variants = (original.variants || []).map((v) => ({
+      ...v,
+      _id: undefined,
+      variantId: `m${new mongoose.Types.ObjectId()}`, // its own versions (carts of the original aren't affected)
+      sku: "",
+    }));
+    const keep = [
+      "brand", "brandSlug", "department", "parentCategory", "childCategory", "categoryPath",
+      "mrp", "sellingPrice", "discountPercent", "maxPrice", "options", "thumbnail", "images",
+      "descriptionHtml", "descriptionText", "features", "highlights", "specifications", "warranty",
+      "maxUserWeight", "dimensions", "weight", "countryOfOrigin", "searchKeywords",
+      "stockStatus", "availabilityMessage", "readyStock",
+    ];
+    const copy = await Product.create({
+      ...Object.fromEntries(keep.filter((k) => original[k] !== undefined).map((k) => [k, original[k]])),
+      supplier: MANUAL,
+      sourceUrl: "",
+      name,
+      slug: await uniqueProductSlug(name, ""),
+      sku: "",
+      variants: variants.map(({ _id, ...v }) => v),
+      isActive: false,
+      visibility: "hidden",
+      hiddenBy: "admin",
+      lastSyncedAt: new Date(),
+    });
+    copy.seo = seoFor(copy);
+    await copy.save();
+    await updateCounts({ path: [], brandSlug: null, live: false }, { path: copy.categoryPath || [], brandSlug: copy.brandSlug, live: false });
+    return this.get(String(copy._id));
+  }
+
   async bulkSetLive({ filters = {}, live, dryRun = false } = {}) {
     if (typeof live !== "boolean") throw new HttpError(400, "Say whether to show (live: true) or hide (live: false).");
     if (!FILTER_KEYS.some((k) => String(filters[k] || "").trim())) {

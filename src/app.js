@@ -61,7 +61,7 @@ app.use(express.urlencoded({ extended: true }));
 // counting, search suggestions while typing and the health check. Errors
 // (status 400+) and anything slower than 1 second are always shown.
 // LOG_REQUESTS=all in .env shows every request again.
-const QUIET = [/^\/api\/v1\/admin\/notifications(\?|$)/, /^\/api\/v1\/track(\?|$)/, /^\/api\/v1\/search\/suggestions(\?|$)/, /^\/health(\?|$)/];
+const QUIET = [/^\/api\/v1\/admin\/notifications(\?|$)/, /^\/api\/v1\/track(\/time)?(\?|$)/, /^\/api\/v1\/search\/suggestions(\?|$)/, /^\/health(\?|$)/];
 app.use(
   morgan("dev", {
     skip: (req, res) => {

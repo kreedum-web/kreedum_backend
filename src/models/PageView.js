@@ -17,11 +17,22 @@ const pageViewSchema = new mongoose.Schema(
     // India day of the visit, "2026-11-18", for daily counts.
     day: { type: String, required: true },
     at: { type: Date, default: Date.now },
+    // One visit (browser tab session): pages opened together, for "time per visit".
+    sessionId: { type: String, default: "", maxlength: 64 },
+    // How long the page was on screen (tab in view), sent when they leave it.
+    durationMs: { type: Number, default: 0 },
+    // Where the visitor is, from their internet address (the address itself
+    // isn't kept): "IN", "UP" (state code), "Lucknow". Filled in a few
+    // minutes later (see utils/visitorLocation.js). Empty for older visits.
+    country: { type: String, default: "" },
+    region: { type: String, default: "" },
+    city: { type: String, default: "" },
   },
   { collection: "page_views", versionKey: false }
 );
 
 pageViewSchema.index({ at: 1 }, { expireAfterSeconds: 400 * 24 * 60 * 60 });
 pageViewSchema.index({ day: 1, visitorId: 1 });
+pageViewSchema.index({ day: 1, path: 1 });
 
 module.exports = mongoose.model("PageView", pageViewSchema);

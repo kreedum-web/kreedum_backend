@@ -1,4 +1,6 @@
+const mongoose = require("mongoose");
 const PageView = require("../models/PageView");
+const { queueLocation } = require("../utils/visitorLocation");
 
 const BOT_PATTERN = /bot|crawl|spider|slurp|preview|headless|lighthouse|pingdom|uptime|facebookexternalhit|whatsapp/i;
 const IST_OFFSET_MS = 330 * 60 * 1000; // India is UTC+5:30
@@ -36,18 +38,23 @@ function cleanPath(path = "") {
   return (text.startsWith("/") ? text : `/${text}`).slice(0, 300);
 }
 
+const ID = /^[\w-]{8,64}$/;
+
 /**
- * Save one page view. Returns false (and saves nothing) for bots and
- * malformed requests: tracking must never break the website.
+ * Save one page view. Returns its id (the website sends the time spent on
+ * it later), or null for bots and malformed requests: tracking must never
+ * break the website.
  */
-async function recordView({ visitorId, path, referrer, signedIn }, { userAgent = "" } = {}) {
-  if (BOT_PATTERN.test(userAgent)) return false;
+async function recordView({ visitorId, sessionId, path, referrer, signedIn }, { userAgent = "", ip = "" } = {}) {
+  if (BOT_PATTERN.test(userAgent)) return null;
   const id = String(visitorId || "").trim();
-  if (!/^[\w-]{8,64}$/.test(id)) return false;
+  if (!ID.test(id)) return null;
+  const session = String(sessionId || "").trim();
 
   const now = new Date();
-  await PageView.create({
+  const view = await PageView.create({
     visitorId: id,
+    sessionId: ID.test(session) ? session : "",
     path: cleanPath(path),
     referrer: referrerHost(referrer),
     device: deviceOf(userAgent),
@@ -55,7 +62,28 @@ async function recordView({ visitorId, path, referrer, signedIn }, { userAgent =
     day: indiaDay(now),
     at: now,
   });
-  return true;
+  queueLocation(view._id, ip);
+  return String(view._id);
 }
 
-module.exports = { recordView, indiaDay, indiaDayStart, deviceOf, referrerHost, cleanPath };
+// A page counts at most 30 minutes (a tab left open isn't reading).
+const MAX_PAGE_MS = 30 * 60 * 1000;
+
+/**
+ * How long a page was on screen, sent by the website when the visitor
+ * leaves it (or hides the tab). Sent again later with a bigger number if
+ * they come back: the biggest counts. Only for the same visitor, within
+ * 3 hours of opening the page.
+ */
+async function recordTime({ id, visitorId, ms }) {
+  if (!mongoose.Types.ObjectId.isValid(String(id || "")) || !ID.test(String(visitorId || ""))) return false;
+  const duration = Math.round(Number(ms));
+  if (!Number.isFinite(duration) || duration < 500) return false;
+  const result = await PageView.updateOne(
+    { _id: id, visitorId: String(visitorId), at: { $gte: new Date(Date.now() - 3 * 60 * 60 * 1000) } },
+    { $max: { durationMs: Math.min(duration, MAX_PAGE_MS) } }
+  );
+  return result.matchedCount > 0;
+}
+
+module.exports = { recordView, recordTime, MAX_PAGE_MS, indiaDay, indiaDayStart, deviceOf, referrerHost, cleanPath };
