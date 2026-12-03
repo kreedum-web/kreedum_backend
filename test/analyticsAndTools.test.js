@@ -151,3 +151,34 @@ test("move many to a category: needs a filter, counts first, Metro products keep
   assert.equal($set.parentCategory, "dumbbells");
   assert.ok($addToSet.adminLocked.$each.includes("categoryPath"), "kept when the catalogue syncs");
 });
+
+test("traffic periods: today by hour, a whole month, this month up to today", async (t) => {
+  const matches = [];
+  t.mock.method(PageView, "aggregate", async (pipeline) => {
+    matches.push(pipeline[0].$match);
+    if (pipeline[1]?.$group?._id?.$hour) return [{ _id: 9, views: 12, visitors: 5 }, { _id: 11, views: 3, visitors: 2 }];
+    return [];
+  });
+  t.mock.method(PageView, "distinct", async () => []);
+  t.mock.method(SearchLog, "aggregate", async (pipeline) => (matches.push({ search: pipeline[0].$match }), []));
+  for (const model of [Product, Category, Brand]) t.mock.method(model, "find", () => lean([]));
+
+  const now = new Date("2026-12-03T07:00:00Z"); // 12:30 pm in India
+  const today = await stats.traffic({ days: 1 }, now);
+  assert.equal(today.period.label, "Today");
+  assert.equal(today.byHour.length, 13, "0:00 to 12:00");
+  assert.deepEqual(today.byHour[9], { hour: 9, visitors: 5, pageViews: 12 });
+
+  matches.length = 0;
+  const november = await stats.traffic({ month: "2026-11" }, now);
+  assert.equal(november.period.label, "November 2026");
+  assert.equal(november.byDay.length, 30);
+  assert.deepEqual(matches[0].day, { $gte: "2026-11-01", $lte: "2026-11-30" });
+  const search = matches.find((m) => m.search).search.at;
+  assert.equal(search.$lt.toISOString(), "2026-11-30T18:30:00.000Z", "searches up to the end of 30 Nov, India time");
+  assert.equal(november.byHour, null);
+
+  const december = await stats.traffic({ month: "2026-12" }, now);
+  assert.equal(december.byDay.length, 3, "1 to 3 December so far");
+  await assert.rejects(stats.traffic({ month: "2027-01" }, now), /hasn't started/);
+});

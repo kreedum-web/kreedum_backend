@@ -111,13 +111,35 @@ class AdminStatsService {
   }
 
   /** Traffic page: visitors and page views for the last `days` days. */
-  async traffic({ days = 30 } = {}, now = new Date()) {
-    const span = Math.min(Math.max(Number(days) || 30, 1), 365);
-    const list = lastDays(span, now);
-    const match = { day: { $gte: list[0] } };
+  /**
+   * The period asked for:
+   *   { days: 1 }          today (with visitors per hour)
+   *   { days: 7 | 30 | 90 } the last N days, today included
+   *   { month: "2026-11" } one calendar month (this month: up to today)
+   */
+  async traffic({ days = 30, month = "" } = {}, now = new Date()) {
+    const today = indiaDay(now);
+    let list;
+    let label;
+    const monthMatch = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(month || ""));
+    if (monthMatch) {
+      const first = `${month}-01`;
+      if (first > today) throw new HttpError(400, "That month hasn't started yet.");
+      const daysInMonth = new Date(Date.UTC(Number(monthMatch[1]), Number(monthMatch[2]), 0)).getUTCDate();
+      list = Array.from({ length: daysInMonth }, (_, i) => `${month}-${String(i + 1).padStart(2, "0")}`).filter((d) => d <= today);
+      label = new Date(`${first}T00:00:00Z`).toLocaleString("en-IN", { month: "long", year: "numeric", timeZone: "UTC" });
+    } else {
+      const span = Math.min(Math.max(Number(days) || 30, 1), 365);
+      list = lastDays(span, now);
+      label = span === 1 ? "Today" : `Last ${span} days`;
+    }
+    const span = list.length;
+    const match = { day: { $gte: list[0], $lte: list[list.length - 1] } };
     const liveSince = new Date(now.getTime() - 5 * 60 * 1000);
+    // Today: visitors hour by hour (India time).
+    const hourly = !monthMatch && span === 1;
 
-    const [byDay, topPages, referrers, devices, totals, live] = await Promise.all([
+    const [byDay, topPages, referrers, devices, totals, live, byHour] = await Promise.all([
       PageView.aggregate([
         { $match: match },
         { $group: { _id: "$day", views: { $sum: 1 }, visitors: { $addToSet: "$visitorId" } } },
@@ -154,11 +176,30 @@ class AdminStatsService {
         { $group: { _id: "$path", visitors: { $sum: 1 } } },
         { $sort: { visitors: -1 } },
       ]),
+      hourly
+        ? PageView.aggregate([
+            { $match: match },
+            { $group: { _id: { $hour: { date: "$at", timezone: IST } }, views: { $sum: 1 }, visitors: { $addToSet: "$visitorId" } } },
+            { $project: { views: 1, visitors: { $size: "$visitors" } } },
+          ])
+        : Promise.resolve(null),
     ]);
 
-    const insights = await this.insights(match, indiaDayStart(list[0]));
+    // End of the last day (searches are counted by time, not by day).
+    const until = new Date(indiaDayStart(list[list.length - 1]).getTime() + 24 * 3600000);
+    const insights = await this.insights(match, indiaDayStart(list[0]), until);
+    const hours = byHour ? new Map(byHour.map((h) => [h._id, h])) : null;
     return {
       days: span,
+      period: { label, from: list[0], to: list[list.length - 1], month: monthMatch ? month : "" },
+      // Today only: 0–23 up to the current hour.
+      byHour: hours
+        ? Array.from({ length: Number(new Date(now.getTime() + 330 * 60000).toISOString().slice(11, 13)) + 1 }, (_, h) => ({
+            hour: h,
+            visitors: hours.get(h)?.visitors || 0,
+            pageViews: hours.get(h)?.views || 0,
+          }))
+        : null,
       ...insights,
       totals: { visitors: totals[0]?.visitors || 0, pageViews: totals[0]?.views || 0 },
       byDay: fillDays(list, byDay, (r) => ({ visitors: r?.visitors || 0, pageViews: r?.views || 0 })),
@@ -178,7 +219,7 @@ class AdminStatsService {
    * searched words, and time spent. Location and time exist only for visits
    * after this was added (older ones are left out of those numbers).
    */
-  async insights(match, since) {
+  async insights(match, since, until = null) {
     const avgTime = { $avg: { $cond: [{ $gt: ["$durationMs", 0] }, "$durationMs", null] } };
     const byPage = (pattern, limit = 10) =>
       PageView.aggregate([
@@ -216,7 +257,7 @@ class AdminStatsService {
       byPage(/^\/categories\/[^/]+$/),
       byPage(/^\/brands\/[^/]+$/, 8),
       SearchLog.aggregate([
-        { $match: { at: { $gte: since } } },
+        { $match: { at: { $gte: since, ...(until ? { $lt: until } : {}) } } },
         { $group: { _id: "$term", searches: { $sum: 1 }, noResults: { $sum: { $cond: [{ $eq: ["$results", 0] }, 1, 0] } } } },
         { $sort: { searches: -1 } },
         { $limit: 10 },
